@@ -5,52 +5,100 @@ enum GalleryKind {
   object;
 
   static GalleryKind parse(String value) => switch (value) {
-        'person' => GalleryKind.person,
-        'object' => GalleryKind.object,
-        _ => throw FormatException('Unknown gallery kind: $value'),
-      };
+    'person' => GalleryKind.person,
+    'object' => GalleryKind.object,
+    _ => throw FormatException('Unknown gallery kind: $value'),
+  };
 }
 
 class GalleryEntry {
   const GalleryEntry({
     required this.id,
-    required this.name,
+    required this.nameEn,
+    required this.nameAr,
     required this.kind,
-    required this.photo,
+    required this.photos,
     required this.createdAt,
     required this.consentAt,
   });
 
   final String id;
-  final String name;
+  final String nameEn;
+  final String nameAr;
   final GalleryKind kind;
-  final Uint8List photo;
+  final List<Uint8List> photos;
   final DateTime createdAt;
   final DateTime? consentAt;
 
-  Map<String, Object?> toRow() => {
-        'id': id,
-        'name': name,
-        'kind': kind.name,
-        'photo': photo,
-        'created_at': createdAt.toUtc().toIso8601String(),
-        'consent_at': consentAt?.toUtc().toIso8601String(),
-      };
+  String nameFor(String languageCode) => languageCode == 'ar' ? nameAr : nameEn;
+}
 
-  factory GalleryEntry.fromRow(Map<String, Object?> row) {
-    final rawPhoto = row['photo'];
-    if (rawPhoto is! Uint8List) {
-      throw const FormatException('Gallery photo is not stored as a byte array.');
-    }
-    return GalleryEntry(
-      id: row['id']! as String,
-      name: row['name']! as String,
-      kind: GalleryKind.parse(row['kind']! as String),
-      photo: rawPhoto,
-      createdAt: DateTime.parse(row['created_at']! as String),
-      consentAt: row['consent_at'] == null
-          ? null
-          : DateTime.parse(row['consent_at']! as String),
-    );
-  }
+class EventLogRecord {
+  const EventLogRecord({
+    required this.id,
+    required this.timestamp,
+    required this.eventType,
+    required this.source,
+    this.label,
+    this.score,
+    this.detail,
+  });
+
+  final int? id;
+  final DateTime timestamp;
+  final String eventType;
+  final String source;
+  final String? label;
+  final double? score;
+  final String? detail;
+}
+
+class TestRunRecord {
+  const TestRunRecord({
+    required this.id,
+    required this.startedAt,
+    required this.completedAt,
+    required this.total,
+    required this.correct,
+    required this.modelVersion,
+    required this.reportJson,
+  });
+
+  final String id;
+  final DateTime startedAt;
+  final DateTime completedAt;
+  final int total;
+  final int correct;
+  final String? modelVersion;
+  final String reportJson;
+
+  double get accuracy => total == 0 ? 0 : correct / total;
+}
+
+class GalleryEmbedding {
+  const GalleryEmbedding({
+    required this.id,
+    required this.entityId,
+    required this.vector,
+    required this.modelId,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String entityId;
+  final List<double> vector;
+  final String modelId;
+  final DateTime createdAt;
+}
+
+class InstalledArtifact {
+  const InstalledArtifact({
+    required this.modelBytes,
+    required this.manifestJson,
+    required this.importedAt,
+  });
+
+  final Uint8List modelBytes;
+  final String manifestJson;
+  final DateTime importedAt;
 }

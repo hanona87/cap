@@ -14,7 +14,7 @@ flutter build web
 
 For Android, install the Android SDK and run `flutter build apk`.
 
-The app includes local SQLite enrollment storage, consent-gated image enrollment, Arabic/English TTS, camera preview, a TFLite model loader, and a protocol-tested `MockDeviceBridge`. It does not contain model weights or connect to physical hardware yet. The Live Assist screen reports missing artifacts rather than generating placeholder detections.
+The app includes local SQLite enrollment storage, consent-gated image enrollment, Arabic/English TTS, camera preview, a TFLite model loader, local consented gallery ZIP import, and a protocol-tested `MockDeviceBridge`. It does not contain model weights or connect to physical hardware yet. The Live Assist screen reports missing artifacts rather than generating placeholder detections.
 
 To install a final notebook package after its TFLite export passes independent parity:
 
@@ -23,6 +23,10 @@ python3 tools/import_ai_artifacts.py /path/to/VisionAssist_AI_Artifacts_v4.zip
 ```
 
 The importer verifies the package hashes, class map, input metadata, and TFLite parity result before writing the model and manifest into `app/assets/models/`.
+
+Private version-2 gallery packs are imported separately from the Library screen;
+see [app/README.md](./app/README.md#import-a-private-gallery-pack) for the local
+consent and compatibility requirements.
 
 ## Current evidence boundary
 

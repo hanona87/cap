@@ -2,18 +2,26 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 
+import '../ai/gallery_matcher.dart';
 import '../data/gallery_repository.dart';
-import '../models/gallery_entry.dart';
+import '../models/gallery_entry.dart'
+    show GalleryEmbedding, GalleryEntry, GalleryKind;
+import '../services/speech_service.dart';
+import '../ai/gallery_matcher.dart';
 import 'app_strings.dart';
 
 class EnrollmentPage extends StatefulWidget {
   const EnrollmentPage({
     required this.repository,
+    required this.speech,
+    required this.embedder,
     required this.languageCode,
     super.key,
   });
 
   final GalleryRepository repository;
+  final SpeechService speech;
+  final Embedder embedder;
   final String languageCode;
 
   @override
@@ -22,18 +30,40 @@ class EnrollmentPage extends StatefulWidget {
 
 class _EnrollmentPageState extends State<EnrollmentPage> {
   final _formKey = GlobalKey<FormState>();
-  final _nameController = TextEditingController();
+  final _nameEnController = TextEditingController();
+  final _nameArController = TextEditingController();
   final _picker = ImagePicker();
   GalleryKind _kind = GalleryKind.person;
-  Uint8List? _photo;
+  final List<Uint8List> _photos = [];
   bool _consent = false;
   bool _saving = false;
   String? _status;
 
-  Future<void> _choosePhoto(ImageSource source) async {
+  Future<void> _choosePhotos() async {
+    try {
+      final files = await _picker.pickMultiImage(
+        imageQuality: 85,
+        maxWidth: 1600,
+      );
+      if (files.isEmpty) return;
+      final bytes = await Future.wait(files.map((file) => file.readAsBytes()));
+      if (mounted) {
+        setState(() {
+          _photos.addAll(bytes);
+          _status = null;
+        });
+      }
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() => _status = 'Photo picker error: ${error.message}');
+      }
+    }
+  }
+
+  Future<void> _takePhoto() async {
     try {
       final file = await _picker.pickImage(
-        source: source,
+        source: ImageSource.camera,
         imageQuality: 85,
         maxWidth: 1600,
       );
@@ -41,18 +71,20 @@ class _EnrollmentPageState extends State<EnrollmentPage> {
       final bytes = await file.readAsBytes();
       if (mounted) {
         setState(() {
-          _photo = bytes;
+          _photos.add(bytes);
           _status = null;
         });
       }
     } on PlatformException catch (error) {
-      if (mounted) setState(() => _status = 'Photo picker error: ${error.message}');
+      if (mounted) {
+        setState(() => _status = 'Camera permission/error: ${error.message}');
+      }
     }
   }
 
   Future<void> _save() async {
     if (!_formKey.currentState!.validate()) return;
-    if (_photo == null) {
+    if (_photos.isEmpty) {
       setState(() => _status = 'Choose a photo first.');
       return;
     }
@@ -67,21 +99,57 @@ class _EnrollmentPageState extends State<EnrollmentPage> {
     final now = DateTime.now();
     final entry = GalleryEntry(
       id: now.microsecondsSinceEpoch.toString(),
-      name: _nameController.text.trim(),
+      nameEn: _nameEnController.text.trim(),
+      nameAr: _nameArController.text.trim(),
       kind: _kind,
-      photo: _photo!,
+      photos: List.unmodifiable(_photos),
       createdAt: now,
-      consentAt: now,
+      consentAt: _consent ? now : null,
     );
     try {
       await widget.repository.saveEntry(entry);
+      var embeddingStatus = 'Recognition model is not installed.';
+      if (widget.embedder.isAvailable) {
+        try {
+          final vectors = await Future.wait(
+            _photos.map(widget.embedder.embed),
+          );
+          for (var index = 0; index < vectors.length; index++) {
+            await widget.repository.saveEmbedding(
+              GalleryEmbedding(
+                id: '${entry.id}:embedding:$index',
+                entityId: entry.id,
+                vector: vectors[index].toList(growable: false),
+                modelId: widget.embedder.modelId,
+                createdAt: now,
+              ),
+            );
+          }
+          embeddingStatus = 'Embeddings built locally.';
+        } on StateError catch (error) {
+          embeddingStatus = 'Photos saved locally; embedding failed: ${error.message}';
+        } on FormatException catch (error) {
+          embeddingStatus = 'Photos saved locally; embedding failed: ${error.message}';
+        } on PlatformException catch (error) {
+          embeddingStatus = 'Photos saved locally; embedding failed: ${error.message}';
+        }
+      }
       if (!mounted) return;
       setState(() {
-        _status = 'Saved locally. Recognition matching is unavailable until its model is installed.';
-        _photo = null;
+        _status = _photos.length < 3
+            ? 'Saved locally. Three or more varied photos are recommended. $embeddingStatus'
+            : 'Saved locally. $embeddingStatus';
+        _photos.clear();
         _consent = false;
-        _nameController.clear();
+        _nameEnController.clear();
+        _nameArController.clear();
       });
+      await widget.speech.speak(
+        widget.languageCode == 'ar'
+            ? 'تم حفظ الصور محليًا'
+            : 'Enrollment saved locally',
+        widget.languageCode,
+      );
     } on ArgumentError catch (error) {
       if (mounted) setState(() => _status = error.message.toString());
     } on StateError catch (error) {
@@ -93,7 +161,8 @@ class _EnrollmentPageState extends State<EnrollmentPage> {
 
   @override
   void dispose() {
-    _nameController.dispose();
+    _nameEnController.dispose();
+    _nameArController.dispose();
     super.dispose();
   }
 
@@ -105,7 +174,7 @@ class _EnrollmentPageState extends State<EnrollmentPage> {
       children: [
         Text(
           strings.isArabic
-              ? 'تُحفظ الصورة محليًا في قاعدة SQLite على هذا الجهاز.'
+              ? 'تُحفظ الصور محليًا في قاعدة SQLite على هذا الجهاز.'
               : 'Photos are stored locally in this device’s SQLite database.',
         ),
         const SizedBox(height: 12),
@@ -135,20 +204,42 @@ class _EnrollmentPageState extends State<EnrollmentPage> {
               ),
               const SizedBox(height: 12),
               TextFormField(
-                controller: _nameController,
-                decoration: InputDecoration(labelText: strings.name),
+                controller: _nameEnController,
+                textDirection: TextDirection.ltr,
+                decoration: const InputDecoration(labelText: 'English name'),
                 validator: (value) => value == null || value.trim().isEmpty
-                    ? (strings.isArabic ? 'الاسم مطلوب' : 'Name is required')
+                    ? (strings.isArabic
+                          ? 'الاسم بالإنجليزية مطلوب'
+                          : 'English name is required')
                     : null,
               ),
               const SizedBox(height: 12),
-              if (_photo != null)
+              TextFormField(
+                controller: _nameArController,
+                textDirection: TextDirection.rtl,
+                decoration: const InputDecoration(labelText: 'الاسم بالعربية'),
+                validator: (value) => value == null || value.trim().isEmpty
+                    ? 'الاسم بالعربية مطلوب'
+                    : null,
+              ),
+              const SizedBox(height: 12),
+              if (_photos.isNotEmpty)
                 ClipRRect(
                   borderRadius: BorderRadius.circular(12),
-                  child: Image.memory(
-                    _photo!,
-                    height: 220,
-                    fit: BoxFit.contain,
+                  child: SizedBox(
+                    height: 140,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: _photos.length,
+                      separatorBuilder: (_, _) => const SizedBox(width: 8),
+                      itemBuilder: (context, index) => Image.memory(
+                        _photos[index],
+                        width: 140,
+                        fit: BoxFit.cover,
+                        semanticLabel:
+                            'Enrollment photo ${index + 1} of ${_photos.length}',
+                      ),
+                    ),
                   ),
                 )
               else
@@ -156,16 +247,22 @@ class _EnrollmentPageState extends State<EnrollmentPage> {
                   height: 180,
                   child: Center(child: Icon(Icons.image_outlined, size: 56)),
                 ),
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  '${_photos.length} photos selected; at least 3 varied photos are recommended.',
+                ),
+              ),
               Wrap(
                 spacing: 8,
                 children: [
                   OutlinedButton.icon(
-                    onPressed: () => _choosePhoto(ImageSource.gallery),
+                    onPressed: _choosePhotos,
                     icon: const Icon(Icons.photo_library_outlined),
-                    label: Text(strings.pickPhoto),
+                    label: Text(strings.pickPhotos),
                   ),
                   OutlinedButton.icon(
-                    onPressed: () => _choosePhoto(ImageSource.camera),
+                    onPressed: _takePhoto,
                     icon: const Icon(Icons.camera_alt_outlined),
                     label: Text(strings.takePhoto),
                   ),
@@ -177,15 +274,19 @@ class _EnrollmentPageState extends State<EnrollmentPage> {
                 onChanged: (value) => setState(() => _consent = value ?? false),
                 title: Text(
                   strings.isArabic
-                      ? 'أملك الإذن لتخزين الصورة واستخدامها محليًا.'
-                      : 'I have permission to store and use this image locally.',
+                      ? 'أملك الإذن لتخزين الصور واستخدامها محليًا.'
+                      : 'I have permission to store and use these images locally.',
                 ),
                 controlAffinity: ListTileControlAffinity.leading,
               ),
               FilledButton.icon(
                 onPressed: _saving ? null : _save,
                 icon: const Icon(Icons.save_outlined),
-                label: Text(strings.save),
+                label: Text(
+                  widget.embedder.isAvailable
+                      ? strings.saveBuildEmbedding
+                      : strings.save,
+                ),
               ),
               if (_status != null) ...[
                 const SizedBox(height: 8),

@@ -2,8 +2,13 @@ import 'dart:async';
 
 import 'package:camera/camera.dart';
 import 'package:flutter/services.dart';
+import 'package:image/image.dart' as img;
 import 'package:material_ui/material_ui.dart';
 
+import '../ai/gallery_matcher.dart';
+import '../ai/frame_source.dart';
+import '../models/app_settings.dart';
+import '../models/gallery_entry.dart';
 import '../services/app_services.dart';
 import '../services/decision_engine.dart';
 import '../services/device_bridge.dart';
@@ -13,12 +18,12 @@ import 'app_strings.dart';
 class LiveAssistPage extends StatefulWidget {
   const LiveAssistPage({
     required this.services,
-    required this.languageCode,
+    required this.settings,
     super.key,
   });
 
   final AppServices services;
-  final String languageCode;
+  final AppSettings settings;
 
   @override
   State<LiveAssistPage> createState() => _LiveAssistPageState();
@@ -26,44 +31,88 @@ class LiveAssistPage extends StatefulWidget {
 
 class _LiveAssistPageState extends State<LiveAssistPage>
     with WidgetsBindingObserver {
-  final _decisionEngine = DecisionEngine();
   CameraController? _camera;
+  FrameSource? _frameSource;
   LoadedDetector? _detector;
-  StreamSubscription<DeviceMessage>? _deviceSubscription;
+  StreamSubscription<DeviceTelemetry>? _telemetrySubscription;
+  StreamSubscription<DeviceConnectionState>? _connectionSubscription;
   Timer? _assistTimer;
+  late DecisionEngine _decisionEngine;
   String? _status;
+  String? _lastAnnouncement;
   double? _distanceCentimeters;
   List<Detection> _detections = [];
   bool _isProcessing = false;
   bool _isStarting = false;
+  bool _modelAvailable = false;
+  bool _linkLostAnnounced = false;
+  int _scheduledFrame = 0;
+  int? _lastInferenceMilliseconds;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _deviceSubscription = widget.services.deviceBridge.messages.listen(
-      _onDeviceMessage,
+    _decisionEngine = _createDecisionEngine(widget.settings);
+    _telemetrySubscription = widget.services.deviceBridge.telemetry().listen(
+      _onTelemetry,
     );
+    _connectionSubscription = widget.services.deviceBridge
+        .connectionStates()
+        .listen(_onConnectionState);
+    unawaited(_refreshModelAvailability());
   }
 
   @override
   void didUpdateWidget(covariant LiveAssistPage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.settings != widget.settings) {
+      _decisionEngine = _createDecisionEngine(widget.settings);
+    }
     if (oldWidget.services.deviceBridge != widget.services.deviceBridge) {
-      _deviceSubscription?.cancel();
-      _deviceSubscription = widget.services.deviceBridge.messages.listen(
-        _onDeviceMessage,
+      _telemetrySubscription?.cancel();
+      _connectionSubscription?.cancel();
+      _telemetrySubscription = widget.services.deviceBridge.telemetry().listen(
+        _onTelemetry,
       );
+      _connectionSubscription = widget.services.deviceBridge
+          .connectionStates()
+          .listen(_onConnectionState);
     }
   }
 
-  void _onDeviceMessage(DeviceMessage message) {
-    if (message is DistanceReading && mounted) {
-      setState(() => _distanceCentimeters = message.centimeters);
-      if (_assistTimer != null) {
-        unawaited(_announce(detections: const []));
-      }
+  DecisionEngine _createDecisionEngine(AppSettings settings) => DecisionEngine(
+    minimumConfidence: settings.detectionConfidence,
+    warningDistanceCm: settings.warningDistanceCm.toDouble(),
+    criticalDistanceCm: settings.criticalDistanceCm.toDouble(),
+    cooldown: Duration(milliseconds: settings.speechDebounceMs),
+    phrases: widget.services.phrases,
+  );
+
+  Future<void> _refreshModelAvailability() async {
+    final available = await widget.services.modelLoader.hasManifest();
+    if (mounted) setState(() => _modelAvailable = available);
+  }
+
+  void _onTelemetry(DeviceTelemetry telemetry) {
+    if (telemetry.distanceCentimeters == null || !mounted) return;
+    setState(() => _distanceCentimeters = telemetry.distanceCentimeters);
+    if (_assistTimer != null) unawaited(_announce(detections: const []));
+  }
+
+  void _onConnectionState(DeviceConnectionState state) {
+    if (state != DeviceConnectionState.disconnected) {
+      _linkLostAnnounced = false;
+      return;
     }
+    if (_linkLostAnnounced || !mounted) return;
+    _linkLostAnnounced = true;
+    final text = widget.services.phrases.render(
+      'device_link_lost',
+      widget.settings.languageCode,
+    );
+    setState(() => _status = text);
+    unawaited(widget.services.speech.speak(text, widget.settings.languageCode));
   }
 
   Future<void> _startCamera() async {
@@ -87,16 +136,28 @@ class _LiveAssistPageState extends State<LiveAssistPage>
         await controller.dispose();
         return;
       }
-      setState(() => _camera = controller);
+      setState(() {
+        _camera = controller;
+        _frameSource = PhoneCameraSource(controller);
+      });
     } on CameraException catch (error) {
-      if (mounted) setState(() => _status = 'Camera error: ${error.description}');
+      await _reportCameraError(error.description ?? error.code);
     } on PlatformException catch (error) {
-      if (mounted) setState(() => _status = 'Camera permission/error: ${error.message}');
+      await _reportCameraError(error.message ?? 'Camera permission denied.');
     } on StateError catch (error) {
-      if (mounted) setState(() => _status = error.message);
+      await _reportCameraError(error.message);
     } finally {
       if (mounted) setState(() => _isStarting = false);
     }
+  }
+
+  Future<void> _reportCameraError(String message) async {
+    if (mounted) setState(() => _status = 'Camera unavailable: $message');
+    final phrase = widget.services.phrases.render(
+      'camera_unavailable',
+      widget.settings.languageCode,
+    );
+    await widget.services.speech.speak(phrase, widget.settings.languageCode);
   }
 
   Future<void> _startAssist() async {
@@ -112,36 +173,110 @@ class _LiveAssistPageState extends State<LiveAssistPage>
     } on StateError catch (error) {
       if (mounted) setState(() => _status = error.message);
       return;
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() => _status = 'Model runtime error: ${error.message}');
+      }
+      return;
     }
-    setState(() => _status = AppStrings(widget.languageCode).modelReady);
-    _assistTimer = Timer.periodic(
-      const Duration(milliseconds: 900),
-      (_) => unawaited(_analyzeCurrentFrame()),
-    );
+    if (!mounted) return;
+    setState(() {
+      _modelAvailable = true;
+      _status = AppStrings(widget.settings.languageCode).modelReady;
+    });
+    _scheduledFrame = 0;
+    _assistTimer = Timer.periodic(const Duration(milliseconds: 200), (_) {
+      _scheduledFrame++;
+      if (_scheduledFrame % widget.settings.processEveryNthFrame == 0) {
+        unawaited(_analyzeCurrentFrame());
+      }
+    });
     await _analyzeCurrentFrame();
   }
 
-  Future<void> _analyzeCurrentFrame() async {
-    final camera = _camera;
-    final detector = _detector;
-    if (_isProcessing || camera == null || detector == null) return;
-    _isProcessing = true;
+  Future<void> _importModel() async {
     try {
-      final photo = await camera.takePicture();
-      final bytes = await photo.readAsBytes();
+      var replace = false;
+      if (_modelAvailable) {
+        replace = await showDialog<bool>(
+              context: context,
+              builder: (context) => AlertDialog(
+                title: Text(
+                  widget.settings.languageCode == 'ar'
+                      ? 'استبدال النموذج؟'
+                      : 'Replace installed model?',
+                ),
+                content: Text(
+                  widget.settings.languageCode == 'ar'
+                      ? 'سيُستبدل النموذج المحلي الحالي بعد التحقق من الحزمة.'
+                      : 'The current local model will be replaced only after package validation.',
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context, false),
+                    child: Text(
+                      widget.settings.languageCode == 'ar' ? 'إلغاء' : 'Cancel',
+                    ),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(context, true),
+                    child: Text(
+                      widget.settings.languageCode == 'ar'
+                          ? 'استبدال'
+                          : 'Replace',
+                    ),
+                  ),
+                ],
+              ),
+            ) ??
+            false;
+        if (!replace) return;
+      }
+      final imported = await widget.services.modelLoader.importColabZip(
+        replace: replace,
+      );
+      if (!imported || !mounted) return;
+      await _refreshModelAvailability();
+      setState(() => _status = 'Verified Colab detector imported locally.');
+    } on FormatException catch (error) {
+      if (mounted) {
+        setState(() => _status = 'Artifact rejected: ${error.message}');
+      }
+    } on StateError catch (error) {
+      if (mounted) setState(() => _status = error.message);
+    } on PlatformException catch (error) {
+      if (mounted) setState(() => _status = 'Import failed: ${error.message}');
+    }
+  }
+
+  Future<void> _analyzeCurrentFrame() async {
+    final source = _frameSource;
+    final detector = _detector;
+    if (_isProcessing || source == null || detector == null) return;
+    _isProcessing = true;
+    final stopwatch = Stopwatch()..start();
+    try {
+      final bytes = await source.captureFrame();
       final results = detector.detect(bytes);
+      final identities = await _recognizeDetections(bytes, results);
+      stopwatch.stop();
       if (!mounted) return;
       setState(() {
         _detections = results;
+        _lastInferenceMilliseconds = stopwatch.elapsedMilliseconds;
         _status = results.isEmpty
-            ? AppStrings(widget.languageCode).noDetection
-            : '${results.length} detections';
+            ? AppStrings(widget.settings.languageCode).noDetection
+            : '${results.length} detections · ${stopwatch.elapsedMilliseconds} ms';
       });
-      await _announce(detections: results);
+      await _announce(detections: results, identities: identities);
     } on CameraException catch (error) {
-      if (mounted) setState(() => _status = 'Camera error: ${error.description}');
+      if (mounted) {
+        setState(() => _status = 'Camera error: ${error.description}');
+      }
     } on FormatException catch (error) {
-      if (mounted) setState(() => _status = 'Image/model error: ${error.message}');
+      if (mounted) {
+        setState(() => _status = 'Image/model error: ${error.message}');
+      }
     } on StateError catch (error) {
       if (mounted) setState(() => _status = 'Model error: ${error.message}');
     } on PlatformException catch (error) {
@@ -151,39 +286,139 @@ class _LiveAssistPageState extends State<LiveAssistPage>
     }
   }
 
+  Future<List<IdentityHint>> _recognizeDetections(
+    Uint8List frameBytes,
+    List<Detection> detections,
+  ) async {
+    final embedder = widget.services.embedder;
+    if (!embedder.isAvailable || detections.isEmpty) return const [];
+    final entities = await widget.services.gallery.listEntries();
+    final embeddings = await widget.services.gallery.listEmbeddings();
+    if (entities.isEmpty || embeddings.isEmpty) return const [];
+    final image = img.decodeImage(frameBytes);
+    if (image == null) {
+      throw const FormatException('Captured image could not be decoded for matching.');
+    }
+    final modelId = embedder.modelId;
+    final matcher = GalleryMatcher(
+      personThreshold: widget.settings.personSimilarity,
+      objectThreshold: widget.settings.objectSimilarity,
+    );
+    final matches = <IdentityHint>[];
+    for (final detection in detections) {
+      final kind = detection.label.toLowerCase() == 'person'
+          ? GalleryKind.person
+          : GalleryKind.object;
+      if (!entities.any((entity) => entity.kind == kind)) continue;
+      final left = detection.left.floor().clamp(0, image.width);
+      final top = detection.top.floor().clamp(0, image.height);
+      final right = detection.right.ceil().clamp(0, image.width);
+      final bottom = detection.bottom.ceil().clamp(0, image.height);
+      if (right <= left || bottom <= top) continue;
+      final crop = img.copyCrop(
+        image,
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+      );
+      final cropBytes = img.encodeJpg(crop, quality: 85);
+      final vector = await embedder.embed(cropBytes);
+      final match = matcher.match(
+        query: vector.toList(growable: false),
+        modelId: modelId,
+        entities: entities,
+        embeddings: embeddings,
+        kind: kind,
+      );
+      final entity = match.entity;
+      if (match.accepted && entity != null) {
+        matches.add((
+          label: detection.label,
+          entityId: entity.id,
+          kind: entity.kind.name,
+          nameEn: entity.nameEn,
+          nameAr: entity.nameAr,
+          similarity: match.similarity,
+        ));
+      }
+    }
+    return matches;
+  }
+
   Future<void> _announce({
     required List<Detection> detections,
+    List<IdentityHint> identities = const [],
   }) async {
     final decision = _decisionEngine.decide(
       distanceCentimeters: _distanceCentimeters,
       detections: [
         for (final detection in detections)
-          (label: detection.label, confidence: detection.confidence),
+          (
+            label: detection.label,
+            confidence: detection.confidence,
+            area:
+                (detection.right - detection.left) *
+                (detection.bottom - detection.top),
+          ),
       ],
-      languageCode: widget.languageCode,
+      languageCode: widget.settings.languageCode,
+      identities: identities,
+      personSimilarity: widget.settings.personSimilarity,
+      objectSimilarity: widget.settings.objectSimilarity,
     );
     if (decision == null) return;
-    await widget.services.gallery.recordEvent(
-      decision.eventKey,
-      DateTime.now(),
+    try {
+      await widget.services.gallery.recordEvent(
+        EventLogRecord(
+          id: null,
+          timestamp: DateTime.now(),
+          eventType: decision.priority >= 400 ? 'obstacle' : 'detection',
+          source: 'on_device',
+          label: decision.eventKey,
+        ),
+      );
+      final announced = await widget.services.scheduler.announce(
+        decision,
+        languageCode: widget.settings.languageCode,
+        settings: widget.settings,
+      );
+      if (announced && mounted) {
+        setState(() => _lastAnnouncement = decision.text);
+      }
+    } on StateError catch (error) {
+      if (mounted) {
+        setState(() => _status = 'Announcement error: ${error.message}');
+      }
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() => _status = 'Speech/device error: ${error.message}');
+      }
+    }
+  }
+
+  Future<void> _repeatLast() async {
+    final repeated = await widget.services.scheduler.repeatLast(
+      widget.settings.languageCode,
     );
-    await _decisionEngine.announce(
-      decision,
-      speech: widget.services.speech,
-      languageCode: widget.languageCode,
-    );
+    if (!repeated && mounted) {
+      setState(() => _status = 'No announcement is available to repeat.');
+    }
   }
 
   void _stopAssist() {
     _assistTimer?.cancel();
     _assistTimer = null;
+    _detections = [];
+    if (mounted) setState(() => _status = 'Assist is off.');
   }
 
   Future<void> _stopCamera() async {
     _stopAssist();
-    final camera = _camera;
+    final source = _frameSource;
     _camera = null;
-    await camera?.dispose();
+    _frameSource = null;
+    await source?.stop();
     if (mounted) setState(() {});
   }
 
@@ -199,15 +434,17 @@ class _LiveAssistPageState extends State<LiveAssistPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _assistTimer?.cancel();
-    _deviceSubscription?.cancel();
-    _camera?.dispose();
+    _telemetrySubscription?.cancel();
+    _connectionSubscription?.cancel();
+    final source = _frameSource;
+    if (source != null) unawaited(source.stop());
     _detector?.close();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final strings = AppStrings(widget.languageCode);
+    final strings = AppStrings(widget.settings.languageCode);
     final camera = _camera;
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -219,6 +456,33 @@ class _LiveAssistPageState extends State<LiveAssistPage>
             child: Text(strings.prototypeWarning),
           ),
         ),
+        Wrap(
+          spacing: 8,
+          children: [
+            Chip(
+              avatar: const Icon(Icons.model_training_outlined, size: 18),
+              label: Text(
+                _modelAvailable
+                    ? strings.modelReady
+                    : strings.modelNotInstalled,
+              ),
+            ),
+            Chip(
+              avatar: const Icon(Icons.bluetooth_outlined, size: 18),
+              label: Text(
+                widget.services.deviceBridge.connectionState ==
+                        DeviceConnectionState.mock
+                    ? strings.mockConnected
+                    : strings.deviceDisconnected,
+              ),
+            ),
+            if (_distanceCentimeters != null)
+              Chip(
+                avatar: const Icon(Icons.sensors, size: 18),
+                label: Text('${_distanceCentimeters!.toStringAsFixed(0)} cm'),
+              ),
+          ],
+        ),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
@@ -226,7 +490,7 @@ class _LiveAssistPageState extends State<LiveAssistPage>
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  'Local camera preview. ESP32-CAM transport is not connected.',
+                  'Phone camera preview. ESP32-CAM FrameSource is not connected.',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
                 const SizedBox(height: 12),
@@ -238,7 +502,26 @@ class _LiveAssistPageState extends State<LiveAssistPage>
                 else
                   const SizedBox(
                     height: 220,
-                    child: Center(child: Icon(Icons.camera_alt_outlined, size: 64)),
+                    child: Center(
+                      child: Icon(Icons.camera_alt_outlined, size: 64),
+                    ),
+                  ),
+                if (!_modelAvailable) ...[
+                  const SizedBox(height: 12),
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(strings.modelMissingCTA),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _importModel,
+                    icon: const Icon(Icons.file_open_outlined),
+                    label: Text(strings.importModel),
+                  ),
+                ] else
+                  TextButton.icon(
+                    onPressed: _importModel,
+                    icon: const Icon(Icons.update),
+                    label: Text(strings.replaceModel),
                   ),
                 const SizedBox(height: 12),
                 if (camera == null)
@@ -276,23 +559,26 @@ class _LiveAssistPageState extends State<LiveAssistPage>
                   ),
                 if (_status != null) ...[
                   const SizedBox(height: 12),
-                  Semantics(
-                    liveRegion: true,
-                    child: Text(_status!),
-                  ),
+                  Semantics(liveRegion: true, child: Text(_status!)),
                 ],
-                if (_distanceCentimeters != null)
+                if (_lastAnnouncement != null)
                   ListTile(
                     contentPadding: EdgeInsets.zero,
-                    leading: const Icon(Icons.sensors),
-                    title: Text(
-                      '${_distanceCentimeters!.toStringAsFixed(1)} cm',
+                    title: Text(strings.lastAnnouncement),
+                    subtitle: Semantics(
+                      liveRegion: true,
+                      child: Text(_lastAnnouncement!),
                     ),
-                    subtitle: Text(
-                      widget.services.deviceBridge.isConnected
-                          ? strings.simulated
-                          : 'Sensor disconnected',
+                    trailing: IconButton(
+                      tooltip: strings.repeatLast,
+                      onPressed: _repeatLast,
+                      icon: const Icon(Icons.replay),
                     ),
+                  ),
+                if (_lastInferenceMilliseconds != null)
+                  Text(
+                    'Inference + capture: $_lastInferenceMilliseconds ms '
+                    '(speech latency requires separate device measurement).',
                   ),
               ],
             ),

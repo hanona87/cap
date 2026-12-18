@@ -1,10 +1,15 @@
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_litert/flutter_litert.dart';
 import 'package:image/image.dart' as img;
+
+import '../ai/letterbox.dart';
+import '../data/gallery_repository.dart';
+import 'ai_artifact_importer.dart';
 
 class Detection {
   const Detection({
@@ -28,12 +33,14 @@ class LoadedDetector {
   LoadedDetector({
     required this.interpreter,
     required this.classNames,
-    required this.inputSize,
+    required this.contract,
     required this.layout,
     required this.confidenceThreshold,
     required this.nmsIou,
-  })  : _input = interpreter.getInputTensors().single,
-        _output = interpreter.getOutputTensors().single {
+    required this.maxDetections,
+  }) : _input = interpreter.getInputTensors().single,
+       _output = interpreter.getOutputTensors().single {
+    final inputSize = contract.imageSize;
     if (_input.type != TensorType.float32) {
       throw StateError('Only float32 detector inputs are supported.');
     }
@@ -47,16 +54,19 @@ class LoadedDetector {
       );
     }
     if (_output.shape.length != 3 || _output.shape.first != 1) {
-      throw StateError('Expected one batched raw detector output; got ${_output.shape}.');
+      throw StateError(
+        'Expected one batched raw detector output; got ${_output.shape}.',
+      );
     }
   }
 
   final Interpreter interpreter;
   final List<String> classNames;
-  final int inputSize;
+  final LetterboxContract contract;
   final String layout;
   final double confidenceThreshold;
   final double nmsIou;
+  final int maxDetections;
   final Tensor _input;
   final Tensor _output;
 
@@ -65,24 +75,35 @@ class LoadedDetector {
     if (decoded == null) {
       throw const FormatException('Image bytes could not be decoded.');
     }
-    final gain = (inputSize / decoded.width)
-        .clamp(0, inputSize / decoded.height)
-        .toDouble();
-    final resizedWidth = (decoded.width * gain).round();
-    final resizedHeight = (decoded.height * gain).round();
+    final inputSize = contract.imageSize;
+    final transform = LetterboxTransform.forImage(
+      decoded.width,
+      decoded.height,
+      contract,
+    );
     final resized = img.copyResize(
       decoded,
-      width: resizedWidth,
-      height: resizedHeight,
+      width: transform.resizedWidth,
+      height: transform.resizedHeight,
       interpolation: img.Interpolation.linear,
     );
-    final padLeft = (inputSize - resizedWidth) ~/ 2;
-    final padTop = (inputSize - resizedHeight) ~/ 2;
     final canvas = img.Image(width: inputSize, height: inputSize);
-    img.fill(canvas, color: img.ColorRgb8(114, 114, 114));
-    img.compositeImage(canvas, resized, dstX: padLeft, dstY: padTop);
+    img.fill(
+      canvas,
+      color: img.ColorRgb8(
+        contract.padValue,
+        contract.padValue,
+        contract.padValue,
+      ),
+    );
+    img.compositeImage(
+      canvas,
+      resized,
+      dstX: transform.padLeft,
+      dstY: transform.padTop,
+    );
 
-    final inputValues = _toModelInput(canvas, layout);
+    final inputValues = _toModelInput(canvas, layout, contract);
     final input = _reshape(inputValues, _input.shape);
     final output = _zeros(_output.shape);
     interpreter.run(input, output);
@@ -125,22 +146,22 @@ class LoadedDetector {
           boxHeight <= 0) {
         continue;
       }
+      final sourceBox = transform.toSourceBox(
+        left: centerX - boxWidth / 2,
+        top: centerY - boxHeight / 2,
+        right: centerX + boxWidth / 2,
+        bottom: centerY + boxHeight / 2,
+        sourceWidth: decoded.width,
+        sourceHeight: decoded.height,
+      );
       candidates.add(
         _Candidate(
           classId: classId,
           confidence: confidence,
-          left: ((centerX - boxWidth / 2 - padLeft) / gain)
-              .clamp(0, decoded.width)
-              .toDouble(),
-          top: ((centerY - boxHeight / 2 - padTop) / gain)
-              .clamp(0, decoded.height)
-              .toDouble(),
-          right: ((centerX + boxWidth / 2 - padLeft) / gain)
-              .clamp(0, decoded.width)
-              .toDouble(),
-          bottom: ((centerY + boxHeight / 2 - padTop) / gain)
-              .clamp(0, decoded.height)
-              .toDouble(),
+          left: sourceBox.left,
+          top: sourceBox.top,
+          right: sourceBox.right,
+          bottom: sourceBox.bottom,
         ),
       );
     }
@@ -160,12 +181,22 @@ class LoadedDetector {
 
   void close() => interpreter.close();
 
-  Float32List _toModelInput(img.Image image, String tensorLayout) {
+  Float32List _toModelInput(
+    img.Image image,
+    String tensorLayout,
+    LetterboxContract contract,
+  ) {
+    final inputSize = contract.imageSize;
     final values = Float32List(inputSize * inputSize * 3);
     for (var y = 0; y < inputSize; y++) {
       for (var x = 0; x < inputSize; x++) {
         final pixel = image.getPixel(x, y);
-        final channels = [pixel.r / 255, pixel.g / 255, pixel.b / 255];
+        final divisor = contract.normalizeToUnitRange ? 255.0 : 1.0;
+        final channels = [
+          pixel.r / divisor,
+          pixel.g / divisor,
+          pixel.b / divisor,
+        ];
         for (var channel = 0; channel < 3; channel++) {
           final index = tensorLayout == 'NHWC'
               ? ((y * inputSize + x) * 3) + channel
@@ -183,7 +214,11 @@ class LoadedDetector {
     return List.generate(
       shape.first,
       (index) => _reshape(
-        Float32List.sublistView(values, index * itemSize, (index + 1) * itemSize),
+        Float32List.sublistView(
+          values,
+          index * itemSize,
+          (index + 1) * itemSize,
+        ),
         shape.skip(1).toList(),
       ),
       growable: false,
@@ -202,9 +237,13 @@ class LoadedDetector {
   List<double> _flatten(Object value) {
     if (value is num) return [value.toDouble()];
     if (value is Iterable) {
-      return value.expand<double>((item) => _flatten(item)).toList(growable: false);
+      return value
+          .expand<double>((item) => _flatten(item))
+          .toList(growable: false);
     }
-    throw FormatException('Unexpected LiteRT output value: ${value.runtimeType}');
+    throw FormatException(
+      'Unexpected LiteRT output value: ${value.runtimeType}',
+    );
   }
 
   List<_Candidate> _suppress(List<_Candidate> candidates) {
@@ -222,7 +261,7 @@ class LoadedDetector {
       kept.addAll(classKept);
     }
     kept.sort((a, b) => b.confidence.compareTo(a.confidence));
-    return kept;
+    return kept.take(maxDetections).toList(growable: false);
   }
 
   double _iou(_Candidate a, _Candidate b) {
@@ -230,7 +269,8 @@ class LoadedDetector {
     final top = a.top > b.top ? a.top : b.top;
     final right = a.right < b.right ? a.right : b.right;
     final bottom = a.bottom < b.bottom ? a.bottom : b.bottom;
-    final intersection = (right - left).clamp(0, double.infinity) *
+    final intersection =
+        (right - left).clamp(0, double.infinity) *
         (bottom - top).clamp(0, double.infinity);
     final areaA = (a.right - a.left) * (a.bottom - a.top);
     final areaB = (b.right - b.left) * (b.bottom - b.top);
@@ -260,58 +300,104 @@ class _Candidate {
 class ModelLoader {
   static const manifestAsset = 'assets/models/model_manifest.json';
 
+  ModelLoader({this.repository});
+
+  final GalleryRepository? repository;
+
   Future<LoadedDetector> load() async {
-    final manifestText = await rootBundle.loadString(manifestAsset);
-    final decoded = jsonDecode(manifestText);
-    if (decoded is! Map<String, dynamic> || decoded['status'] != 'ready') {
+    final storedArtifact = await repository?.loadArtifact();
+    late final Map<String, dynamic> decoded;
+    late final Uint8List bytes;
+    if (storedArtifact != null) {
+      final parsed = jsonDecode(storedArtifact.manifestJson);
+      if (parsed is! Map<String, dynamic>) {
+        throw const FormatException(
+          'Imported model manifest is not a JSON object.',
+        );
+      }
+      decoded = parsed;
+      bytes = storedArtifact.modelBytes;
+    } else {
+      final manifestText = await _loadBundledManifest();
+      final parsed = jsonDecode(manifestText);
+      if (parsed is! Map<String, dynamic>) {
+        throw const FormatException(
+          'Bundled model manifest is not a JSON object.',
+        );
+      }
+      decoded = parsed;
+      final asset = decoded['model_asset'];
+      if (asset is! String || asset.isEmpty) {
+        throw const FormatException(
+          'Bundled model manifest has no model asset path.',
+        );
+      }
+      final assetData = await rootBundle.load(asset);
+      bytes = assetData.buffer.asUint8List(
+        assetData.offsetInBytes,
+        assetData.lengthInBytes,
+      );
+    }
+    if (decoded['status'] != 'ready') {
       throw const FormatException('The local detector manifest is not ready.');
     }
-    final asset = decoded['model_asset'];
     final expectedHash = decoded['sha256'];
     final classNames = decoded['class_names'];
     final inputSize = decoded['input_size'];
     final layout = decoded['layout'];
-    if (asset is! String ||
-        expectedHash is! String ||
+    final rawContract = decoded['letterbox_contract'];
+    if (expectedHash is! String ||
         classNames is! List ||
         classNames.isEmpty ||
         classNames.any((name) => name is! String) ||
         inputSize is! int ||
         layout is! String ||
-        !{'NHWC', 'NCHW'}.contains(layout)) {
-      throw const FormatException('The local detector manifest is incomplete or invalid.');
+        !{'NHWC', 'NCHW'}.contains(layout) ||
+        rawContract is! Map<String, dynamic>) {
+      throw const FormatException(
+        'The local detector manifest is incomplete or invalid.',
+      );
     }
     if (layout != 'NHWC') {
-      throw const FormatException('This app build currently requires an NHWC model input.');
+      throw const FormatException(
+        'This app build currently requires an NHWC model input.',
+      );
+    }
+    final contract = LetterboxContract.fromJson(rawContract);
+    if (contract.imageSize != inputSize) {
+      throw const FormatException(
+        'Model input and letterbox sizes do not match.',
+      );
     }
     final confidenceThreshold =
         (decoded['confidence_threshold'] as num?)?.toDouble() ?? 0.35;
     final nmsIou = (decoded['nms_iou'] as num?)?.toDouble() ?? 0.45;
+    final maxDetections = decoded['max_detections'] as int? ?? 20;
     if (confidenceThreshold < 0 ||
         confidenceThreshold > 1 ||
         nmsIou < 0 ||
-        nmsIou > 1) {
-      throw const FormatException('Confidence and NMS thresholds must be between 0 and 1.');
+        nmsIou > 1 ||
+        maxDetections < 1 ||
+        maxDetections > 300) {
+      throw const FormatException(
+        'Confidence and NMS thresholds must be between 0 and 1.',
+      );
     }
-    final assetData = await rootBundle.load(asset);
-    final bytes = assetData.buffer.asUint8List(
-      assetData.offsetInBytes,
-      assetData.lengthInBytes,
-    );
     final actualHash = sha256.convert(bytes).toString();
     if (actualHash != expectedHash) {
       throw StateError('Detector SHA-256 does not match its manifest.');
     }
-    await initializeWeb();
+    if (kIsWeb) await initializeWeb();
     final interpreter = await Interpreter.fromBytes(bytes);
     try {
       return LoadedDetector(
         interpreter: interpreter,
         classNames: classNames.cast<String>(),
-        inputSize: inputSize,
+        contract: contract,
         layout: layout,
         confidenceThreshold: confidenceThreshold,
         nmsIou: nmsIou,
+        maxDetections: maxDetections,
       );
     } on Object {
       interpreter.close();
@@ -320,11 +406,70 @@ class ModelLoader {
   }
 
   Future<bool> hasManifest() async {
+    if (await repository?.loadArtifact() != null) return true;
     try {
       await rootBundle.loadString(manifestAsset);
       return true;
     } on FlutterError {
       return false;
+    }
+  }
+
+  Future<String?> modelVersion() async {
+    final artifact = await repository?.loadArtifact();
+    if (artifact != null) {
+      final decoded = jsonDecode(artifact.manifestJson);
+      return decoded is Map<String, dynamic>
+          ? decoded['source_model_version'] as String?
+          : null;
+    }
+    try {
+      final decoded = jsonDecode(await rootBundle.loadString(manifestAsset));
+      return decoded is Map<String, dynamic>
+          ? decoded['source_model_version'] as String?
+          : null;
+    } on FlutterError {
+      return null;
+    }
+  }
+
+  Future<bool> importColabZip({bool replace = false}) async {
+    final targetRepository = repository;
+    if (targetRepository == null) {
+      throw StateError('Artifact import requires a local repository.');
+    }
+    if (!replace && await targetRepository.loadArtifact() != null) {
+      throw StateError(
+        'A local detector already exists; explicitly confirm replacement first.',
+      );
+    }
+    final selectedFiles = await FilePicker.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const ['zip'],
+    );
+    if (selectedFiles.isEmpty) return false;
+    final selectedFile = selectedFiles.single;
+    final fileLength = await selectedFile.length();
+    if (fileLength == null ||
+        fileLength <= 0 ||
+        fileLength > AiArtifactImporter.maxZipBytes) {
+      throw StateError(
+        'Selected ZIP is empty or exceeds the 128 MiB import limit.',
+      );
+    }
+    final bytes = await selectedFile.readAsBytes();
+    final artifact = AiArtifactImporter.validate(bytes);
+    await targetRepository.saveArtifact(artifact);
+    return true;
+  }
+
+  Future<String> _loadBundledManifest() async {
+    try {
+      return await rootBundle.loadString(manifestAsset);
+    } on FlutterError {
+      throw StateError(
+        'No verified detector is installed. Import a parity-verified Colab ZIP.',
+      );
     }
   }
 }

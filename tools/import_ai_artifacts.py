@@ -15,6 +15,7 @@ MODEL_MEMBER = "models/yolo/best.tflite"
 CLASSES_MEMBER = "configs/classes.json"
 DECISION_MEMBER = "configs/decision_engine.json"
 LETTERBOX_MEMBER = "configs/letterbox_contract.json"
+PHRASES_MEMBER = "configs/phrases_ar_en.json"
 MAX_MODEL_BYTES = 512 * 1024 * 1024
 
 
@@ -76,7 +77,12 @@ def load_verified_tflite(package_path: Path) -> tuple[bytes, dict[str, Any]]:
             entry.get("archive_path"): entry.get("sha256")
             for entry in package_manifest.get("files", [])
         }
-        for member in (CLASSES_MEMBER, DECISION_MEMBER, LETTERBOX_MEMBER):
+        for member in (
+            CLASSES_MEMBER,
+            DECISION_MEMBER,
+            LETTERBOX_MEMBER,
+            PHRASES_MEMBER,
+        ):
             expected = records.get(member)
             if not isinstance(expected, str) or hashlib.sha256(archive.read(member)).hexdigest() != expected:
                 raise ValueError(f"AI package is missing or has a hash mismatch for {member}.")
@@ -88,14 +94,20 @@ def load_verified_tflite(package_path: Path) -> tuple[bytes, dict[str, Any]]:
         if [item.get("class_id") for item in ordered_classes] != list(range(len(ordered_classes))):
             raise ValueError("Class IDs must be contiguous and begin at zero.")
         class_names = [item.get("name") for item in ordered_classes]
+        class_names_en = [item.get("name_en", name) for item, name in zip(ordered_classes, class_names)]
+        class_names_ar = [item.get("name_ar") for item in ordered_classes]
         if any(not isinstance(name, str) or not name.strip() for name in class_names):
             raise ValueError("Every class must have a non-empty name.")
+        if any(not isinstance(name, str) or not name.strip() for name in class_names_en + class_names_ar):
+            raise ValueError("Every class must have English and Arabic names.")
         if len(set(class_names)) != len(class_names):
             raise ValueError("Class names must be unique.")
 
         decision = _read_json(archive, DECISION_MEMBER)
         letterbox = _read_json(archive, LETTERBOX_MEMBER)
+        phrases = _read_json(archive, PHRASES_MEMBER)
         confidence = decision.get("confidence_min")
+        max_detections = decision.get("max_detections", 20)
         nms_iou = letterbox.get("nms", {}).get("app_iou_threshold")
         input_size = input_shape[1]
         if (
@@ -103,9 +115,38 @@ def load_verified_tflite(package_path: Path) -> tuple[bytes, dict[str, Any]]:
             or not 0 <= confidence <= 1
             or not isinstance(nms_iou, (int, float))
             or not 0 <= nms_iou <= 1
+            or not isinstance(max_detections, int)
+            or not 1 <= max_detections <= 300
             or letterbox.get("imgsz") != input_size
         ):
             raise ValueError("Model thresholds or letterbox size do not match the TFLite input.")
+        if (
+            letterbox.get("stride") != 32
+            or letterbox.get("pad_value") != 114
+            or letterbox.get("scaleup") is not True
+            or letterbox.get("auto") is not False
+            or letterbox.get("center") is not True
+            or letterbox.get("color_order") != "RGB"
+        ):
+            raise ValueError("Letterbox contract does not match the app's RGB/stride/pad contract.")
+        phrase_events = phrases.get("events")
+        if not isinstance(phrase_events, dict) or not phrase_events:
+            raise ValueError("Phrase configuration must contain bilingual events.")
+        for event, translations in phrase_events.items():
+            if (
+                not isinstance(translations, dict)
+                or not isinstance(translations.get("en"), str)
+                or not isinstance(translations.get("ar"), str)
+            ):
+                raise ValueError(f"Phrase event {event!r} must include English and Arabic.")
+        phrase_events.setdefault(
+            "class_detected",
+            {"en": "{label} ahead.", "ar": "{label_ar} أمامك."},
+        )
+        phrase_classes = {
+            name.lower(): {"en": name_en, "ar": name_ar}
+            for name, name_en, name_ar in zip(class_names, class_names_en, class_names_ar)
+        }
 
         app_manifest = {
             "schema_version": 1,
@@ -114,9 +155,13 @@ def load_verified_tflite(package_path: Path) -> tuple[bytes, dict[str, Any]]:
             "sha256": actual_hash,
             "input_size": input_size,
             "layout": layout,
-            "class_names": class_names,
+            "class_names": class_names_en,
+            "class_names_ar": class_names_ar,
             "confidence_threshold": float(confidence),
             "nms_iou": float(nms_iou),
+            "max_detections": max_detections,
+            "letterbox_contract": letterbox,
+            "phrases": {"events": phrase_events, "classes": phrase_classes},
             "source_model_version": package_manifest.get("model_version_id"),
             "source_parity": "PASS",
         }
